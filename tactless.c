@@ -11,6 +11,10 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
+#define getpid _getpid
+#else
+#include <unistd.h>
 #endif
 
 typedef unsigned char byte;
@@ -250,13 +254,17 @@ byte *tactless_readfile(const char *filename, size_t *size) {
   return text;
 }
 
+/*
+ * Writes through a temporary file named for this process, so that processes
+ * sharing a cache directory never write to the same temporary file.
+ */
 static int writeall(const char *filename, const byte *text, size_t size) {
-  size_t fnlen = strlen(filename);
-  char *tmpname = malloc(fnlen + 5);
+  size_t tmplen = strlen(filename) + 32;
+  char *tmpname = malloc(tmplen);
   if (!tmpname) {
     return 0;
   }
-  snprintf(tmpname, fnlen + 5, "%s.tmp", filename);
+  snprintf(tmpname, tmplen, "%s.%ld.tmp", filename, (long)getpid());
   FILE *f = fopen(tmpname, "w");
   if (!f) {
     free(tmpname);
@@ -488,10 +496,8 @@ static byte *download_from_cdn(CURL *curl, const struct cdns *cdns,
       free(text);
       return 0;
     }
-    if (!writeall(filename, text, *size)) {
-      free(text);
-      return 0;
-    }
+    /* The content is verified, so failing to cache it does not fail the get. */
+    (void)writeall(filename, text, *size);
   }
   return text;
 }
@@ -534,10 +540,8 @@ static byte *download_from_cdn_archive(CURL *curl, const struct cdns *cdns,
       free(text);
       return 0;
     }
-    if (!writeall(filename, text, *size)) {
-      free(text);
-      return 0;
-    }
+    /* The content is verified, so failing to cache it does not fail the get. */
+    (void)writeall(filename, text, *size);
   }
   return text;
 }
@@ -1567,34 +1571,35 @@ struct tactless *tactless_open(const char *product, const char *build_config) {
   return t;
 }
 
-unsigned char *tactless_get_fdid(const tactless *t, int32_t fdid,
-                                 size_t *size) {
+int tactless_get_fdid(const tactless *t, int32_t fdid, unsigned char **data,
+                      size_t *size) {
   const byte *ckey = fdid2ckey(&t->root, fdid);
   if (!ckey) {
     return 0;
   }
   const byte *ekey = ckey2ekey(&t->encoding, ckey);
   if (!ekey) {
-    return 0;
+    return -1;
   }
   const unsigned char *ae = ekey2ae(&t->archives_index, ekey);
   if (!ae) {
-    return 0;
+    return -1;
   }
   const byte *archive = ae + 16;
   size_t asize = uint32be(ae + 32);
   size_t aoffset = uint32be(ae + 36);
-  return download_from_cdn_archive(t->curl, &t->cdns, t->cachedir, archive,
-                                   asize, aoffset, ckey, ekey, size);
+  *data = download_from_cdn_archive(t->curl, &t->cdns, t->cachedir, archive,
+                                    asize, aoffset, ckey, ekey, size);
+  return *data ? 1 : -1;
 }
 
-unsigned char *tactless_get_name(const tactless *t, const char *name,
-                                 size_t *size) {
+int tactless_get_name(const tactless *t, const char *name, unsigned char **data,
+                      size_t *size) {
   int32_t fdid;
   if (!name2fdid(&t->root, name, &fdid)) {
     return 0;
   }
-  return tactless_get_fdid(t, fdid, size);
+  return tactless_get_fdid(t, fdid, data, size);
 }
 
 void tactless_dump(const struct tactless *t) {

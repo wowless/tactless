@@ -89,9 +89,11 @@ static int fdid(int argc, char **argv) {
     tactless_close(t);
     return 0;
   }
+  unsigned char *data;
   size_t size;
-  unsigned char *data = tactless_get_fdid(t, fdid_val, &size);
-  if (!data) {
+  int status = tactless_get_fdid(t, fdid_val, &data, &size);
+  if (status != 1) {
+    fputs(status == 0 ? "not found\n" : "error fetching file\n", stderr);
     tactless_close(t);
     return 0;
   }
@@ -123,9 +125,11 @@ static int name(int argc, char **argv) {
     fputs("error opening tactless\n", stderr);
     return 0;
   }
+  unsigned char *data;
   size_t size;
-  unsigned char *data = tactless_get_name(t, argv[1], &size);
-  if (!data) {
+  int status = tactless_get_name(t, argv[1], &data, &size);
+  if (status != 1) {
+    fputs(status == 0 ? "not found\n" : "error fetching file\n", stderr);
     tactless_close(t);
     return 0;
   }
