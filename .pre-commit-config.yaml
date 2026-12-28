@@ -33,7 +33,7 @@ repos:
     entry: clang-tidy -p .build-pre-commit
     name: clang-tidy
     language: python
-    additional_dependencies: [clang-tidy]
+    additional_dependencies: [clang-tidy==22.1.8]
     types: [c]
 - repo: meta
   hooks:
