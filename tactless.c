@@ -282,18 +282,22 @@ static int writeall(const char *filename, const byte *text, size_t size) {
   return 1;
 }
 
-static uint16_t uint16be(const byte *s) { return s[1] | s[0] << 8; }
+static uint16_t uint16be(const byte *s) {
+  return (uint16_t)((uint32_t)s[1] | (uint32_t)s[0] << 8);
+}
 
 static uint32_t uint24be(const byte *s) {
-  return s[2] | s[1] << 8 | s[0] << 16;
+  return (uint32_t)s[2] | (uint32_t)s[1] << 8 | (uint32_t)s[0] << 16;
 }
 
 static uint32_t uint32be(const byte *s) {
-  return s[3] | s[2] << 8 | s[1] << 16 | s[0] << 24;
+  return (uint32_t)s[3] | (uint32_t)s[2] << 8 | (uint32_t)s[1] << 16 |
+         (uint32_t)s[0] << 24;
 }
 
 static uint32_t uint32le(const byte *s) {
-  return s[0] | s[1] << 8 | s[2] << 16 | s[3] << 24;
+  return (uint32_t)s[0] | (uint32_t)s[1] << 8 | (uint32_t)s[2] << 16 |
+         (uint32_t)s[3] << 24;
 }
 
 static void md5sum(const byte *s, size_t size, byte *digest) {
