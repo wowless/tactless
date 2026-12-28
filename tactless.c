@@ -11,7 +11,9 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#define WIN32_LEAN_AND_MEAN
 #include <process.h>
+#include <windows.h>
 #define getpid _getpid
 #else
 #include <unistd.h>
@@ -62,16 +64,35 @@ static size_t collect_callback(void *data, size_t size, size_t nmemb,
   return realsize;
 }
 
+/*
+ * Fail a transfer that cannot connect within 30 seconds, or that stays below
+ * 1 KiB/s for 60 seconds, instead of waiting forever on a stalled server.
+ */
+static void set_timeouts(CURL *curl) {
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+}
+
+static long response_code(CURL *curl) {
+  long code = 0;
+  if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK) {
+    return 0;
+  }
+  return code;
+}
+
 static byte *download(CURL *curl, const char *url, size_t *size) {
   struct collect_buffer buffer;
   memset(&buffer, 0, sizeof(buffer));
+  set_timeouts(curl);
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &buffer);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_callback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
   CURLcode code = curl_easy_perform(curl);
-  if (code != CURLE_OK) {
+  if (code != CURLE_OK || response_code(curl) != 200) {
     free(buffer.data);
     return NULL;
   }
@@ -85,6 +106,7 @@ static byte *download_range(CURL *curl, const char *url, size_t start,
   memset(&buffer, 0, sizeof(buffer));
   char range[50];
   sprintf(range, "%zu-%zu", start, end);
+  set_timeouts(curl);
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_RANGE, range);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
@@ -92,7 +114,16 @@ static byte *download_range(CURL *curl, const char *url, size_t start,
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_callback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
   CURLcode code = curl_easy_perform(curl);
-  if (code != CURLE_OK) {
+  /* Do not leave the range set on a handle that is reused for other gets. */
+  curl_easy_setopt(curl, CURLOPT_RANGE, NULL);
+  long status = code == CURLE_OK ? response_code(curl) : 0;
+  /*
+   * A server may answer a range that covers the whole object with 200 and the
+   * whole object; anything else must be a 206 with exactly the requested size.
+   */
+  int ok = (status == 206 || (status == 200 && start == 0)) &&
+           buffer.received == end - start + 1;
+  if (!ok) {
     free(buffer.data);
     return NULL;
   }
@@ -225,7 +256,7 @@ static int download_versions(CURL *curl, const char *product,
 }
 
 byte *tactless_readfile(const char *filename, size_t *size) {
-  FILE *f = fopen(filename, "r");
+  FILE *f = fopen(filename, "rb");
   if (!f) {
     return 0;
   }
@@ -265,7 +296,7 @@ static int writeall(const char *filename, const byte *text, size_t size) {
     return 0;
   }
   snprintf(tmpname, tmplen, "%s.%ld.tmp", filename, (long)getpid());
-  FILE *f = fopen(tmpname, "w");
+  FILE *f = fopen(tmpname, "wb");
   if (!f) {
     free(tmpname);
     return 0;
@@ -281,7 +312,12 @@ static int writeall(const char *filename, const byte *text, size_t size) {
     free(tmpname);
     return 0;
   }
+#ifdef _WIN32
+  /* rename() on Windows refuses to replace a file that already exists. */
+  if (!MoveFileExA(tmpname, filename, MOVEFILE_REPLACE_EXISTING)) {
+#else
   if (rename(tmpname, filename) != 0) {
+#endif
     remove(tmpname);
     free(tmpname);
     return 0;
@@ -351,7 +387,8 @@ static byte *parse_blte(const byte *s, size_t size, const byte *ekey,
   for (const byte *entry = s + 12; entry != s + header_size; entry += 24) {
     uint32_t compressed_size = uint32be(entry);
     uint32_t uncompressed_size = uint32be(entry + 4);
-    if (end - data < compressed_size) {
+    /* Every chunk starts with a one-byte encoding mode. */
+    if (compressed_size == 0 || end - data < compressed_size) {
       return 0;
     }
     if (!md5check(data, compressed_size, entry + 8)) {
@@ -383,6 +420,10 @@ static byte *parse_blte(const byte *s, size_t size, const byte *ekey,
         *zeros = 1;
         break;
       case 'N':
+        if (compressed_size - 1 != uncompressed_size) {
+          free(out);
+          return 0;
+        }
         memcpy(cursor, data + 1, compressed_size - 1);
         break;
       case 'Z':
@@ -838,6 +879,7 @@ static int download_archives_index_multi(const struct cdns *cdns,
     if (!curl) {
       return 0;
     }
+    set_timeouts(curl);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &c[i].buffer);
@@ -857,8 +899,8 @@ static int download_archives_index_multi(const struct cdns *cdns,
   for (int i = 0; i < nf; ++i) {
     int rem;
     CURLMsg *msg = curl_multi_info_read(multi, &rem);
-    if (msg->msg != CURLMSG_DONE || msg->data.result != CURLE_OK ||
-        rem != nf - i - 1) {
+    if (!msg || msg->msg != CURLMSG_DONE || msg->data.result != CURLE_OK ||
+        rem != nf - i - 1 || response_code(msg->easy_handle) != 200) {
       return 0;
     }
   }
@@ -967,8 +1009,10 @@ int tactless_encoding_parse(const byte *s, size_t n,
     return 0;
   }
   uint32_t espec_block_size = uint32be(s + 18);
-  if (n <
-      22 + (cekey_page_count + espec_page_count) * 4128 + espec_block_size) {
+  /* Computed in size_t, step by step, so that no sum can wrap. */
+  size_t num_pages = (size_t)cekey_page_count + espec_page_count;
+  if (num_pages > (n - 22) / 4128 ||
+      espec_block_size > n - 22 - num_pages * 4128) {
     /* wrong size */
     return 0;
   }
