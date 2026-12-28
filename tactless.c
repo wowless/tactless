@@ -2,11 +2,22 @@
 
 #include <ctype.h>
 #include <curl/curl.h>
+#include <errno.h>
 #include <openssl/md5.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <zlib.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define WIN32_LEAN_AND_MEAN
+#include <process.h>
+#include <windows.h>
+#define getpid _getpid
+#else
+#include <unistd.h>
+#endif
 
 typedef unsigned char byte;
 
@@ -22,8 +33,9 @@ static size_t collect_header_callback(char *data, size_t size, size_t nitems,
   if (realsize >= 16 && !memcmp(data, "Content-Length: ", 16)) {
     memcpy(data, data + 16, realsize - 16);
     data[realsize - 16] = '\0';
-    long length = atol(data);
-    if (length == 0) {
+    char *endptr;
+    long length = strtol(data, &endptr, 10);
+    if (endptr == data || length <= 0) {
       return 0;
     }
     struct collect_buffer *buffer = cbarg;
@@ -52,16 +64,35 @@ static size_t collect_callback(void *data, size_t size, size_t nmemb,
   return realsize;
 }
 
+/*
+ * Fail a transfer that cannot connect within 30 seconds, or that stays below
+ * 1 KiB/s for 60 seconds, instead of waiting forever on a stalled server.
+ */
+static void set_timeouts(CURL *curl) {
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 30L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+}
+
+static long response_code(CURL *curl) {
+  long code = 0;
+  if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code) != CURLE_OK) {
+    return 0;
+  }
+  return code;
+}
+
 static byte *download(CURL *curl, const char *url, size_t *size) {
   struct collect_buffer buffer;
   memset(&buffer, 0, sizeof(buffer));
+  set_timeouts(curl);
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &buffer);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_callback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
   CURLcode code = curl_easy_perform(curl);
-  if (code != CURLE_OK) {
+  if (code != CURLE_OK || response_code(curl) != 200) {
     free(buffer.data);
     return NULL;
   }
@@ -75,6 +106,7 @@ static byte *download_range(CURL *curl, const char *url, size_t start,
   memset(&buffer, 0, sizeof(buffer));
   char range[50];
   sprintf(range, "%zu-%zu", start, end);
+  set_timeouts(curl);
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_RANGE, range);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
@@ -82,7 +114,16 @@ static byte *download_range(CURL *curl, const char *url, size_t start,
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_callback);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
   CURLcode code = curl_easy_perform(curl);
-  if (code != CURLE_OK) {
+  /* Do not leave the range set on a handle that is reused for other gets. */
+  curl_easy_setopt(curl, CURLOPT_RANGE, NULL);
+  long status = code == CURLE_OK ? response_code(curl) : 0;
+  /*
+   * A server may answer a range that covers the whole object with 200 and the
+   * whole object; anything else must be a 206 with exactly the requested size.
+   */
+  int ok = (status == 206 || (status == 200 && start == 0)) &&
+           buffer.received == end - start + 1;
+  if (!ok) {
     free(buffer.data);
     return NULL;
   }
@@ -133,12 +174,14 @@ static int parse_hash(const char *s, char delim, byte *hash) {
   if (end - s != 32) {
     return 0;
   }
-  unsigned int x;
   for (; s != end; s += 2, ++hash) {
-    if (sscanf(s, "%02x", &x) != 1) {
+    char hex[3] = {s[0], s[1], '\0'};
+    char *endptr;
+    byte val = (byte)strtoul(hex, &endptr, 16);
+    if (endptr != hex + 2) {
       return 0;
     }
-    *hash = x;
+    *hash = val;
   }
   return 1;
 }
@@ -171,8 +214,21 @@ static int parse_versions(const char *s, struct versions *versions) {
   if (!s) {
     return 0;
   }
-  int a, b, c, d;
-  if (sscanf(s, "|%d.%d.%d.%d|", &a, &b, &c, &d) != 4) {
+  char *endptr;
+  int a = (int)strtol(s + 1, &endptr, 10);
+  if (endptr == s + 1 || *endptr != '.') {
+    return 0;
+  }
+  int b = (int)strtol(endptr + 1, &endptr, 10);
+  if (*endptr != '.') {
+    return 0;
+  }
+  int c = (int)strtol(endptr + 1, &endptr, 10);
+  if (*endptr != '.') {
+    return 0;
+  }
+  int d = (int)strtol(endptr + 1, &endptr, 10);
+  if (*endptr != '|') {
     return 0;
   }
   versions->major = a;
@@ -200,7 +256,7 @@ static int download_versions(CURL *curl, const char *product,
 }
 
 byte *tactless_readfile(const char *filename, size_t *size) {
-  FILE *f = fopen(filename, "r");
+  FILE *f = fopen(filename, "rb");
   if (!f) {
     return 0;
   }
@@ -229,33 +285,63 @@ byte *tactless_readfile(const char *filename, size_t *size) {
   return text;
 }
 
+/*
+ * Writes through a temporary file named for this process, so that processes
+ * sharing a cache directory never write to the same temporary file.
+ */
 static int writeall(const char *filename, const byte *text, size_t size) {
-  FILE *f = fopen(filename, "w");
+  size_t tmplen = strlen(filename) + 32;
+  char *tmpname = malloc(tmplen);
+  if (!tmpname) {
+    return 0;
+  }
+  snprintf(tmpname, tmplen, "%s.%ld.tmp", filename, (long)getpid());
+  FILE *f = fopen(tmpname, "wb");
   if (!f) {
+    free(tmpname);
     return 0;
   }
   if (fwrite(text, size, 1, f) != 1) {
     fclose(f);
+    remove(tmpname);
+    free(tmpname);
     return 0;
   }
   if (fclose(f) != 0) {
+    remove(tmpname);
+    free(tmpname);
     return 0;
   }
+#ifdef _WIN32
+  /* rename() on Windows refuses to replace a file that already exists. */
+  if (!MoveFileExA(tmpname, filename, MOVEFILE_REPLACE_EXISTING)) {
+#else
+  if (rename(tmpname, filename) != 0) {
+#endif
+    remove(tmpname);
+    free(tmpname);
+    return 0;
+  }
+  free(tmpname);
   return 1;
 }
 
-static uint16_t uint16be(const byte *s) { return s[1] | s[0] << 8; }
+static uint16_t uint16be(const byte *s) {
+  return (uint16_t)((uint32_t)s[1] | (uint32_t)s[0] << 8);
+}
 
 static uint32_t uint24be(const byte *s) {
-  return s[2] | s[1] << 8 | s[0] << 16;
+  return (uint32_t)s[2] | (uint32_t)s[1] << 8 | (uint32_t)s[0] << 16;
 }
 
 static uint32_t uint32be(const byte *s) {
-  return s[3] | s[2] << 8 | s[1] << 16 | s[0] << 24;
+  return (uint32_t)s[3] | (uint32_t)s[2] << 8 | (uint32_t)s[1] << 16 |
+         (uint32_t)s[0] << 24;
 }
 
 static uint32_t uint32le(const byte *s) {
-  return s[0] | s[1] << 8 | s[2] << 16 | s[3] << 24;
+  return (uint32_t)s[0] | (uint32_t)s[1] << 8 | (uint32_t)s[2] << 16 |
+         (uint32_t)s[3] << 24;
 }
 
 static void md5sum(const byte *s, size_t size, byte *digest) {
@@ -301,7 +387,8 @@ static byte *parse_blte(const byte *s, size_t size, const byte *ekey,
   for (const byte *entry = s + 12; entry != s + header_size; entry += 24) {
     uint32_t compressed_size = uint32be(entry);
     uint32_t uncompressed_size = uint32be(entry + 4);
-    if (end - data < compressed_size) {
+    /* Every chunk starts with a one-byte encoding mode. */
+    if (compressed_size == 0 || end - data < compressed_size) {
       return 0;
     }
     if (!md5check(data, compressed_size, entry + 8)) {
@@ -333,6 +420,10 @@ static byte *parse_blte(const byte *s, size_t size, const byte *ekey,
         *zeros = 1;
         break;
       case 'N':
+        if (compressed_size - 1 != uncompressed_size) {
+          free(out);
+          return 0;
+        }
         memcpy(cursor, data + 1, compressed_size - 1);
         break;
       case 'Z':
@@ -355,6 +446,43 @@ static byte *parse_blte(const byte *s, size_t size, const byte *ekey,
   return out;
 }
 
+static int get_cache_dir(char *buf, size_t bufsize) {
+#ifdef _WIN32
+  const char *appdata = getenv("LOCALAPPDATA");
+  if (!appdata) {
+    return 0;
+  }
+  int n = snprintf(buf, bufsize, "%s/tactless", appdata);
+  if (n < 0 || (size_t)n >= bufsize) {
+    return 0;
+  }
+  if (_mkdir(buf) != 0 && errno != EEXIST) {
+    return 0;
+  }
+#else
+  const char *xdg = getenv("XDG_CACHE_HOME");
+  if (xdg && xdg[0]) {
+    int n = snprintf(buf, bufsize, "%s/tactless", xdg);
+    if (n < 0 || (size_t)n >= bufsize) {
+      return 0;
+    }
+  } else {
+    const char *home = getenv("HOME");
+    if (!home) {
+      return 0;
+    }
+    int n = snprintf(buf, bufsize, "%s/.cache/tactless", home);
+    if (n < 0 || (size_t)n >= bufsize) {
+      return 0;
+    }
+  }
+  if (mkdir(buf, 0755) != 0 && errno != EEXIST) {
+    return 0;
+  }
+#endif
+  return 1;
+}
+
 static void hash2hex(const byte *hash, char *hex) {
   for (const byte *end = hash + 16; hash != end; ++hash, hex += 2) {
     sprintf(hex, "%02x", *hash);
@@ -369,12 +497,16 @@ static int mkurl(char *url, size_t size, const struct cdns *cdns,
 }
 
 static byte *download_from_cdn(CURL *curl, const struct cdns *cdns,
-                               const char *kind, const byte *ckey,
-                               const byte *ekey, size_t *size) {
+                               const char *cachedir, const char *kind,
+                               const byte *ckey, const byte *ekey,
+                               size_t *size) {
   char hex[33];
   hash2hex(ckey, hex);
-  char filename[39];
-  sprintf(filename, "cache/%s", hex);
+  char filename[300];
+  if (snprintf(filename, sizeof(filename), "%s/%s", cachedir, hex) >=
+      (int)sizeof(filename)) {
+    return 0;
+  }
   byte *text = tactless_readfile(filename, size);
   if (text && md5check(text, *size, ckey)) {
     return text;
@@ -405,22 +537,24 @@ static byte *download_from_cdn(CURL *curl, const struct cdns *cdns,
       free(text);
       return 0;
     }
-    if (!writeall(filename, text, *size)) {
-      free(text);
-      return 0;
-    }
+    /* The content is verified, so failing to cache it does not fail the get. */
+    (void)writeall(filename, text, *size);
   }
   return text;
 }
 
 static byte *download_from_cdn_archive(CURL *curl, const struct cdns *cdns,
+                                       const char *cachedir,
                                        const byte *archive, size_t esize,
                                        size_t offset, const byte *ckey,
                                        const byte *ekey, size_t *size) {
   char hex[33];
   hash2hex(ckey, hex);
-  char filename[39];
-  sprintf(filename, "cache/%s", hex);
+  char filename[300];
+  if (snprintf(filename, sizeof(filename), "%s/%s", cachedir, hex) >=
+      (int)sizeof(filename)) {
+    return 0;
+  }
   byte *text = tactless_readfile(filename, size);
   if (text && md5check(text, *size, ckey)) {
     return text;
@@ -447,10 +581,8 @@ static byte *download_from_cdn_archive(CURL *curl, const struct cdns *cdns,
       free(text);
       return 0;
     }
-    if (!writeall(filename, text, *size)) {
-      free(text);
-      return 0;
-    }
+    /* The content is verified, so failing to cache it does not fail the get. */
+    (void)writeall(filename, text, *size);
   }
   return text;
 }
@@ -501,10 +633,11 @@ static int parse_build_config(const char *s,
 }
 
 static int download_build_config(CURL *curl, const struct cdns *cdns,
-                                 const byte *hash,
+                                 const char *cachedir, const byte *hash,
                                  struct build_config *build_config) {
   size_t size;
-  byte *text = download_from_cdn(curl, cdns, "config", hash, 0, &size);
+  byte *text =
+      download_from_cdn(curl, cdns, cachedir, "config", hash, 0, &size);
   if (!text) {
     return 0;
   }
@@ -558,10 +691,11 @@ static int parse_cdn_config(const char *s, struct cdn_config *cdn_config) {
 }
 
 static int download_cdn_config(CURL *curl, const struct cdns *cdns,
-                               const byte *hash,
+                               const char *cachedir, const byte *hash,
                                struct cdn_config *cdn_config) {
   size_t size;
-  byte *text = download_from_cdn(curl, cdns, "config", hash, 0, &size);
+  byte *text =
+      download_from_cdn(curl, cdns, cachedir, "config", hash, 0, &size);
   if (!text) {
     return 0;
   }
@@ -712,6 +846,7 @@ static int archive_sort_cmp(const void *a, const void *b) {
 
 static int download_archives_index_multi(const struct cdns *cdns,
                                          const struct cdn_config *cdn_config,
+                                         const char *cachedir,
                                          struct multi_collect *c, CURLM *multi,
                                          struct archives_index *a) {
   int n = cdn_config->narchives;
@@ -723,9 +858,12 @@ static int download_archives_index_multi(const struct cdns *cdns,
   char hex[33];
   int nf = 0;
   for (int i = 0; i < n; ++i) {
-    char filename[45];
+    char filename[306];
     hash2hex(cdn_config->archives[i], hex);
-    sprintf(filename, "cache/%s.index", hex);
+    if (snprintf(filename, sizeof(filename), "%s/%s.index", cachedir, hex) >=
+        (int)sizeof(filename)) {
+      return 0;
+    }
     size_t size;
     byte *text = tactless_readfile(filename, &size);
     c[i].cached = text && tactless_archive_index_parse(text, size, &c[i].index);
@@ -741,6 +879,7 @@ static int download_archives_index_multi(const struct cdns *cdns,
     if (!curl) {
       return 0;
     }
+    set_timeouts(curl);
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, collect_header_callback);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &c[i].buffer);
@@ -760,8 +899,8 @@ static int download_archives_index_multi(const struct cdns *cdns,
   for (int i = 0; i < nf; ++i) {
     int rem;
     CURLMsg *msg = curl_multi_info_read(multi, &rem);
-    if (msg->msg != CURLMSG_DONE || msg->data.result != CURLE_OK ||
-        rem != nf - i - 1) {
+    if (!msg || msg->msg != CURLMSG_DONE || msg->data.result != CURLE_OK ||
+        rem != nf - i - 1 || response_code(msg->easy_handle) != 200) {
       return 0;
     }
   }
@@ -773,10 +912,14 @@ static int download_archives_index_multi(const struct cdns *cdns,
     int ret = tactless_archive_index_parse(c[i].buffer.data, c[i].buffer.size,
                                            &c[i].index);
     if (ret) {
-      char filename[45];
+      char filename[306];
       hash2hex(cdn_config->archives[i], hex);
-      sprintf(filename, "cache/%s.index", hex);
-      ret = writeall(filename, c[i].buffer.data, c[i].buffer.size);
+      if (snprintf(filename, sizeof(filename), "%s/%s.index", cachedir, hex) >=
+          (int)sizeof(filename)) {
+        ret = 0;
+      } else {
+        ret = writeall(filename, c[i].buffer.data, c[i].buffer.size);
+      }
     }
     overall = overall && ret;
   }
@@ -806,11 +949,13 @@ static int download_archives_index_multi(const struct cdns *cdns,
 
 static int download_archives_index(const struct cdns *cdns,
                                    const struct cdn_config *cdn_config,
+                                   const char *cachedir,
                                    struct archives_index *a) {
   int n = cdn_config->narchives;
   struct multi_collect *c = calloc(n, sizeof(*c));
   CURLM *m = curl_multi_init();
-  int ret = c && m && download_archives_index_multi(cdns, cdn_config, c, m, a);
+  int ret = c && m &&
+            download_archives_index_multi(cdns, cdn_config, cachedir, c, m, a);
   if (c) {
     for (int i = 0; i < n; ++i) {
       curl_multi_remove_handle(m, c[i].curl);
@@ -825,9 +970,11 @@ static int download_archives_index(const struct cdns *cdns,
 }
 
 static int download_install(CURL *curl, const struct cdns *cdns,
-                            const byte *ckey, const byte *ekey) {
+                            const char *cachedir, const byte *ckey,
+                            const byte *ekey) {
   size_t size;
-  byte *text = download_from_cdn(curl, cdns, "data", ckey, ekey, &size);
+  byte *text =
+      download_from_cdn(curl, cdns, cachedir, "data", ckey, ekey, &size);
   int ret = text != NULL;
   free(text);
   return ret;
@@ -862,8 +1009,10 @@ int tactless_encoding_parse(const byte *s, size_t n,
     return 0;
   }
   uint32_t espec_block_size = uint32be(s + 18);
-  if (n <
-      22 + (cekey_page_count + espec_page_count) * 4128 + espec_block_size) {
+  /* Computed in size_t, step by step, so that no sum can wrap. */
+  size_t num_pages = (size_t)cekey_page_count + espec_page_count;
+  if (num_pages > (n - 22) / 4128 ||
+      espec_block_size > n - 22 - num_pages * 4128) {
     /* wrong size */
     return 0;
   }
@@ -922,10 +1071,11 @@ void tactless_encoding_dump(const struct tactless_encoding *e) {
 void tactless_encoding_free(struct tactless_encoding *e) { free(e->data); }
 
 static int download_encoding(CURL *curl, const struct cdns *cdns,
-                             const byte *ckey, const byte *ekey,
-                             struct tactless_encoding *e) {
+                             const char *cachedir, const byte *ckey,
+                             const byte *ekey, struct tactless_encoding *e) {
   size_t size;
-  byte *text = download_from_cdn(curl, cdns, "data", ckey, ekey, &size);
+  byte *text =
+      download_from_cdn(curl, cdns, cachedir, "data", ckey, ekey, &size);
   if (!text) {
     return 0;
   }
@@ -1375,10 +1525,12 @@ void tactless_root_free(struct tactless_root *root) {
   free(root->names);
 }
 
-static int download_root(CURL *curl, const struct cdns *cdns, const byte *ckey,
+static int download_root(CURL *curl, const struct cdns *cdns,
+                         const char *cachedir, const byte *ckey,
                          const byte *ekey, struct tactless_root *root) {
   size_t size;
-  byte *text = download_from_cdn(curl, cdns, "data", ckey, ekey, &size);
+  byte *text =
+      download_from_cdn(curl, cdns, cachedir, "data", ckey, ekey, &size);
   if (!text) {
     return 0;
   }
@@ -1389,6 +1541,7 @@ static int download_root(CURL *curl, const struct cdns *cdns, const byte *ckey,
 
 struct tactless {
   CURL *curl;
+  char cachedir[256];
   struct cdns cdns;
   struct versions versions;
   struct build_config build_config;
@@ -1400,6 +1553,9 @@ struct tactless {
 
 static int tactless_init(struct tactless *t, const char *product,
                          const char *build_config) {
+  if (!get_cache_dir(t->cachedir, sizeof(t->cachedir))) {
+    return 0;
+  }
   CURL *curl = curl_easy_init();
   if (!curl) {
     return 0;
@@ -1415,30 +1571,33 @@ static int tactless_init(struct tactless *t, const char *product,
       !parse_hash(build_config, '\0', t->versions.build_config)) {
     return 0;
   }
-  if (!download_build_config(curl, &t->cdns, t->versions.build_config,
-                             &t->build_config)) {
+  if (!download_build_config(curl, &t->cdns, t->cachedir,
+                             t->versions.build_config, &t->build_config)) {
     return 0;
   }
-  if (!download_cdn_config(curl, &t->cdns, t->versions.cdn_config,
+  if (!download_cdn_config(curl, &t->cdns, t->cachedir, t->versions.cdn_config,
                            &t->cdn_config)) {
     return 0;
   }
   const struct build_config *b = &t->build_config;
-  if (!download_install(curl, &t->cdns, b->install_ckey, b->install_ekey)) {
+  if (!download_install(curl, &t->cdns, t->cachedir, b->install_ckey,
+                        b->install_ekey)) {
     return 0;
   }
-  if (!download_encoding(curl, &t->cdns, b->encoding_ckey, b->encoding_ekey,
-                         &t->encoding)) {
+  if (!download_encoding(curl, &t->cdns, t->cachedir, b->encoding_ckey,
+                         b->encoding_ekey, &t->encoding)) {
     return 0;
   }
   const byte *root_ekey = ckey2ekey(&t->encoding, b->root_ckey);
   if (!root_ekey) {
     return 0;
   }
-  if (!download_root(curl, &t->cdns, b->root_ckey, root_ekey, &t->root)) {
+  if (!download_root(curl, &t->cdns, t->cachedir, b->root_ckey, root_ekey,
+                     &t->root)) {
     return 0;
   }
-  if (!download_archives_index(&t->cdns, &t->cdn_config, &t->archives_index)) {
+  if (!download_archives_index(&t->cdns, &t->cdn_config, t->cachedir,
+                               &t->archives_index)) {
     return 0;
   }
   return 1;
@@ -1456,34 +1615,35 @@ struct tactless *tactless_open(const char *product, const char *build_config) {
   return t;
 }
 
-unsigned char *tactless_get_fdid(const tactless *t, int32_t fdid,
-                                 size_t *size) {
+int tactless_get_fdid(const tactless *t, int32_t fdid, unsigned char **data,
+                      size_t *size) {
   const byte *ckey = fdid2ckey(&t->root, fdid);
   if (!ckey) {
     return 0;
   }
   const byte *ekey = ckey2ekey(&t->encoding, ckey);
   if (!ekey) {
-    return 0;
+    return -1;
   }
   const unsigned char *ae = ekey2ae(&t->archives_index, ekey);
   if (!ae) {
-    return 0;
+    return -1;
   }
   const byte *archive = ae + 16;
   size_t asize = uint32be(ae + 32);
   size_t aoffset = uint32be(ae + 36);
-  return download_from_cdn_archive(t->curl, &t->cdns, archive, asize, aoffset,
-                                   ckey, ekey, size);
+  *data = download_from_cdn_archive(t->curl, &t->cdns, t->cachedir, archive,
+                                    asize, aoffset, ckey, ekey, size);
+  return *data ? 1 : -1;
 }
 
-unsigned char *tactless_get_name(const tactless *t, const char *name,
-                                 size_t *size) {
+int tactless_get_name(const tactless *t, const char *name, unsigned char **data,
+                      size_t *size) {
   int32_t fdid;
   if (!name2fdid(&t->root, name, &fdid)) {
     return 0;
   }
-  return tactless_get_fdid(t, fdid, size);
+  return tactless_get_fdid(t, fdid, data, size);
 }
 
 void tactless_dump(const struct tactless *t) {
@@ -1543,9 +1703,9 @@ void tactless_dump(const struct tactless *t) {
         printf("ManifestInterfaceTOCData.db2 archive size = %zu\n", size);
         printf("ManifestInterfaceTOCData.db2 archive offset = %zu\n", offset);
         size_t db2_size;
-        byte *data =
-            download_from_cdn_archive(t->curl, &t->cdns, archive, size, offset,
-                                      db2_ckey, db2_ekey, &db2_size);
+        byte *data = download_from_cdn_archive(t->curl, &t->cdns, t->cachedir,
+                                               archive, size, offset, db2_ckey,
+                                               db2_ekey, &db2_size);
         if (data) {
           printf("ManifestInterfaceTOCData.db2 content size = %zu\n", db2_size);
           free(data);
