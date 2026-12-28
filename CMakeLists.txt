@@ -20,3 +20,10 @@ target_link_libraries(tactless PRIVATE CURL::libcurl OpenSSL::Crypto ZLIB::ZLIB)
 
 add_executable(main main.c)
 target_link_libraries(main tactless)
+
+enable_testing()
+add_executable(tactless_test tests/tactless_test.c)
+target_include_directories(tactless_test SYSTEM PRIVATE acutest/include)
+target_link_libraries(tactless_test PRIVATE CURL::libcurl OpenSSL::Crypto
+                                            ZLIB::ZLIB)
+add_test(NAME tactless_test COMMAND tactless_test)

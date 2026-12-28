@@ -8,9 +8,15 @@ struct tactless;
 typedef struct tactless tactless;
 
 tactless *tactless_open(const char *product, const char *build_config);
-unsigned char *tactless_get_fdid(const tactless *t, int32_t fdid, size_t *size);
-unsigned char *tactless_get_name(const tactless *t, const char *name,
-                                 size_t *size);
+
+/*
+ * Each returns 1 and sets *data and *size on success, 0 if the file is not in
+ * this build, and -1 on any other failure.
+ */
+int tactless_get_fdid(const tactless *t, int32_t fdid, unsigned char **data,
+                      size_t *size);
+int tactless_get_name(const tactless *t, const char *name, unsigned char **data,
+                      size_t *size);
 void tactless_close(tactless *t);
 void tactless_dump(const tactless *t);
 
